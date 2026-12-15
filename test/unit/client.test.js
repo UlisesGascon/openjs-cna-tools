@@ -5,7 +5,8 @@ import {
   CnaClient,
   CnaAuthError,
   CnaTimeoutError,
-  CnaOperationError
+  CnaOperationError,
+  CnaPendingApprovalError
 } from '../../lib/index.js'
 
 const CREDS = {
@@ -313,6 +314,117 @@ describe('CnaClient.poll', () => {
     await assert.rejects(
       () => client.poll('abc'),
       (err) => err instanceof CnaOperationError && err.runId === 99
+    )
+  })
+})
+
+describe('CnaClient supervised buckets (waiting for approval)', () => {
+  const waiting = (runId = 55) => okJson({ status: 'waiting', run_id: runId })
+  const success = (result = { cve_id: 'CVE-2026-4242' }) => okJson({
+    status: 'completed', conclusion: 'success', run_id: 55, url: 'u', result
+  })
+
+  it('throws CnaPendingApprovalError on the first waiting status by default', async () => {
+    let polls = 0
+    const client = new CnaClient({
+      ...CREDS,
+      fetch: async () => { polls += 1; return polls === 1 ? okJson({ status: 'in_progress', run_id: 55 }) : waiting() }
+    })
+    await assert.rejects(
+      () => client.waitForCompletion('abc', { timeoutMs: 1000, intervalMs: 5 }),
+      (err) => err instanceof CnaPendingApprovalError &&
+        err.correlationId === 'abc' && err.runId === 55 && /coordinator approval/.test(err.message)
+    )
+    assert.equal(polls, 2, 'detaches immediately, no further polling')
+  })
+
+  it('reserveCve surfaces the dispatch correlation id on the pending error', async () => {
+    const client = new CnaClient({
+      ...CREDS,
+      fetch: stubFetch([okJson({ correlation_id: 'r9', status: 'queued' }), waiting(77)])
+    })
+    await assert.rejects(
+      () => client.reserveCve({ timeoutMs: 1000, intervalMs: 5 }),
+      (err) => err instanceof CnaPendingApprovalError && err.correlationId === 'r9' && err.runId === 77
+    )
+  })
+
+  it('keeps polling with waitForApproval and does not count waiting towards the timeout', async () => {
+    // 20 waiting polls at 5ms each comfortably exceed the 30ms timeout; only
+    // the (paused) waiting time is spent, so the run must still resolve.
+    const queue = [...Array.from({ length: 20 }, () => waiting()), okJson({ status: 'in_progress' }), success()]
+    const client = new CnaClient({ ...CREDS, fetch: stubFetch(queue) })
+    const run = await client.waitForCompletion('abc', { timeoutMs: 30, intervalMs: 5, waitForApproval: true })
+    assert.equal(run.result.cve_id, 'CVE-2026-4242')
+  })
+
+  it('still times out on active (non-waiting) time with waitForApproval', async () => {
+    const client = new CnaClient({ ...CREDS, fetch: async () => okJson({ status: 'in_progress', run_id: 3 }) })
+    await assert.rejects(
+      () => client.waitForCompletion('abc', { timeoutMs: 30, intervalMs: 5, waitForApproval: true }),
+      (err) => err instanceof CnaTimeoutError && err.runId === 3
+    )
+  })
+
+  it('hints at a coordinator rejection when a waiting run ends in failure', async () => {
+    const client = new CnaClient({
+      ...CREDS,
+      fetch: stubFetch([waiting(), okJson({ status: 'completed', conclusion: 'failure', run_id: 55 })])
+    })
+    await assert.rejects(
+      () => client.waitForCompletion('abc', { timeoutMs: 1000, intervalMs: 5, waitForApproval: true }),
+      (err) => err instanceof CnaOperationError && err.runId === 55 && /may have been rejected/.test(err.message)
+    )
+  })
+
+  it('does not hint at a rejection when the run never waited', async () => {
+    const client = new CnaClient({
+      ...CREDS,
+      fetch: async () => okJson({ status: 'completed', conclusion: 'failure', run_id: 1 })
+    })
+    await assert.rejects(
+      () => client.waitForCompletion('abc', { timeoutMs: 1000, intervalMs: 5 }),
+      (err) => err instanceof CnaOperationError && !/rejected/.test(err.message)
+    )
+  })
+
+  it('timeout without any run_id hints that the run may have scrolled out', async () => {
+    const client = new CnaClient({ ...CREDS, fetch: async () => okJson({ correlation_id: 'abc', status: 'pending' }) })
+    await assert.rejects(
+      () => client.waitForCompletion('abc', { timeoutMs: 20, intervalMs: 5 }),
+      (err) => err instanceof CnaTimeoutError && err.runId === undefined && /never found a run/.test(err.message)
+    )
+  })
+
+  it('resume polls an existing run without dispatching', async () => {
+    const urls = []
+    const client = new CnaClient({
+      ...CREDS,
+      fetch: async (url) => { urls.push(url); return success({ published: true }) }
+    })
+    const out = await client.resume('abc', { timeoutMs: 1000, intervalMs: 5 })
+    assert.deepEqual(urls, ['https://worker.example.workers.dev/runs/abc'])
+    assert.deepEqual(out, { correlationId: 'abc', runId: 55, run: out.run, result: { published: true } })
+  })
+
+  it('resume still detaches while the run is waiting', async () => {
+    const client = new CnaClient({ ...CREDS, fetch: async () => waiting() })
+    await assert.rejects(() => client.resume('abc', { timeoutMs: 1000, intervalMs: 5 }), CnaPendingApprovalError)
+  })
+
+  it('resumeReserveCve resolves like reserveCve', async () => {
+    const client = new CnaClient({ ...CREDS, fetch: async () => success() })
+    const out = await client.resumeReserveCve('abc', { timeoutMs: 1000, intervalMs: 5 })
+    assert.equal(out.cveId, 'CVE-2026-4242')
+    assert.equal(out.correlationId, 'abc')
+    assert.equal(out.runId, 55)
+  })
+
+  it('poll fails fast when the Worker rejects the correlation id (400)', async () => {
+    const client = new CnaClient({ ...CREDS, fetch: async () => okJson({ error: 'invalid_correlation_id' }, 400) })
+    await assert.rejects(
+      () => client.resume('not-a-uuid', { timeoutMs: 1000, intervalMs: 5 }),
+      (err) => err instanceof CnaOperationError && /invalid_correlation_id/.test(err.message)
     )
   })
 })
