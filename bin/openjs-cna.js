@@ -11,6 +11,7 @@ import {
   CnaAuthError,
   CnaTimeoutError,
   CnaOperationError,
+  CnaPendingApprovalError,
   CnaReviewBlockedError
 } from '../lib/errors.js'
 
@@ -54,6 +55,15 @@ Global flags:
   --version, -v
   --help, -h
 
+Exit codes:
+  0  success
+  1  operation failed or review blocked
+  2  authentication / configuration error
+  3  timed out
+  4  waiting for CNA coordinator approval (supervised bucket); collect the
+     result later with the command printed on stderr
+  64 usage error
+
 Run 'openjs-cna-experimental <command> --help' for command-specific options.
 `
   )
@@ -66,6 +76,7 @@ function showVersion () {
 function mapErrorToExit (e) {
   if (e instanceof CnaAuthError) return 2
   if (e instanceof CnaTimeoutError) return 3
+  if (e instanceof CnaPendingApprovalError) return 4
   if (e instanceof CnaReviewBlockedError) return 1
   if (e instanceof CnaOperationError) return 1
   return 1
@@ -108,11 +119,18 @@ async function main () {
       e instanceof CnaAuthError ||
       e instanceof CnaTimeoutError ||
       e instanceof CnaOperationError ||
+      e instanceof CnaPendingApprovalError ||
       e instanceof CnaReviewBlockedError
     ) {
-      process.stderr.write(`✖ ${e.message}\n`)
+      // A run held for approval is not a failure: the operation is queued
+      // and runs once a coordinator approves it.
+      const pending = e instanceof CnaPendingApprovalError
+      process.stderr.write(`${pending ? '⏸' : '✖'} ${e.message}\n`)
       if (e.correlationId || e.runId) {
         process.stderr.write(`  Forward to coordinator: correlation_id=${e.correlationId ?? '?'}, run_id=${e.runId ?? '?'}\n`)
+      }
+      if (e.resumeCommand) {
+        process.stderr.write(`  Collect the result once approved: ${e.resumeCommand}\n`)
       }
       process.exit(mapErrorToExit(e))
     }
