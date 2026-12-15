@@ -14,6 +14,7 @@ For project maintainers under the OpenJS CNA who need to reserve, publish, updat
   - [Setting up CNA credentials](#setting-up-cna-credentials)
   - [Protecting your credentials](#protecting-your-credentials)
   - [Typical workflow](#typical-workflow)
+  - [Supervised buckets](#supervised-buckets)
   - [Troubleshooting](#troubleshooting)
 - [Library](#library)
 - [Design](#design)
@@ -31,6 +32,7 @@ For project maintainers under the OpenJS CNA who need to reserve, publish, updat
 | `openjs-cna-experimental publish <cve-id> -f container.json` | Publish a v5.2 CNA Container. Runs the reviewer first by default. |
 | `openjs-cna-experimental publish -f a.json -f b.json …` | Batch publish. Reviews every record first and sends nothing unless all pass, then publishes each in order. `--skip-published` makes reruns idempotent, `--json` prints one result per record. |
 | `openjs-cna-experimental update <cve-id> -f container.json` | Update a published CVE record. Same review semantics as `publish`. |
+| `openjs-cna-experimental status <correlation-id>` | Check (or `--wait` for) an earlier operation, e.g. one held for coordinator approval on a [supervised bucket](#supervised-buckets). |
 | `openjs-cna-experimental get <cve-id>` | Fetch a published CVE's container from MITRE. |
 | `openjs-cna-experimental list` | List every CVE id in the bucket. |
 | `openjs-cna-experimental convert <advisory-url>` | Turn a GitHub Security Advisory into a draft CNA Container. Accepts published per-repo URLs (`https://github.com/<owner>/<repo>/security/advisories/<GHSA>`) and global-database URLs (`https://github.com/advisories/<GHSA>`) for public ones. |
@@ -132,6 +134,9 @@ openjs-cna-experimental review container.json
 openjs-cna-experimental publish "$CVE" -f container.json
 ```
 
+On a supervised bucket steps 1 and 5 wait for a CNA coordinator: see the
+[supervised workflow](#typical-workflow-on-a-supervised-bucket).
+
 Useful flags:
 
 - `--no-strict` (on `review`, `publish`, `update`): let warnings pass as warnings. True blockers still abort.
@@ -168,11 +173,125 @@ How a batch behaves, and what to expect on a retry:
   once for the same release. The lookups roughly double the run time.
 - **Review blockers stop everything.** If any record has a blocker nothing
   is sent, with or without `--skip-published`.
+- **Not supported on supervised buckets.** The batch stops at the first
+  record held for coordinator approval: see
+  [Supervised buckets](#supervised-buckets).
+
+### Supervised buckets
+
+Some buckets are *supervised*: a CNA coordinator approves each write
+(`reserve`, `publish`, `update`; reads are never gated) before it reaches
+MITRE. The API is the same, but the run sits in a `waiting` status until a
+coordinator approves it, which can take hours. The CLI detects this and
+does not block.
+
+#### Typical workflow on a supervised bucket
+
+Same steps as the [typical workflow](#typical-workflow), but the
+reservation and the publish each wait for an approval. Each of those
+commands stops with exit code 4 and prints the command that collects the
+result once a coordinator has approved:
+
+```sh
+# 1. Request a CVE id. The request is queued for approval; note the
+#    correlation id printed on stderr.
+openjs-cna-experimental reserve
+#   ⏸ Run <reserve-id> is waiting for CNA coordinator approval (supervised bucket). …
+#     Collect the result once approved: openjs-cna-experimental reserve --resume <reserve-id>
+
+# ... the coordinator approves the reservation (or contacts you if not) ...
+
+# 2. Collect the CVE id. Still waiting? It exits 4 again; retry later, or
+#    add --wait to block until the approval lands.
+CVE=$(openjs-cna-experimental reserve --resume <reserve-id>)
+echo "Reserved $CVE"
+
+# 3. Draft, polish and review exactly as in the typical workflow.
+openjs-cna-experimental convert https://github.com/owner/repo/security/advisories/GHSA-xxxx-xxxx-xxxx \
+  --cve "$CVE" > container.json
+openjs-cna-experimental review container.json
+
+# 4. Publish. Review runs first as usual; the publish itself is queued
+#    for approval. The coordinator sees the exact payload sent to MITRE.
+openjs-cna-experimental publish "$CVE" -f container.json
+#   ⏸ Run <publish-id> is waiting for CNA coordinator approval (supervised bucket). …
+#     Collect the result once approved: openjs-cna-experimental publish <CVE> --resume <publish-id>
+
+# ... the coordinator approves the publish ...
+
+# 5. Confirm the outcome. Do not run `publish` again: the queued one goes
+#    out on approval and a second one would be queued as well.
+openjs-cna-experimental publish "$CVE" --resume <publish-id>
+```
+
+Updating a published record later works the same way: `update <cve-id> -f
+container.json` queues it, `update <cve-id> --resume <update-id>` confirms it.
+
+Several CVEs in one release: batch publish is not supported (see below),
+so publish each record with its own `publish <cve-id> -f <file>` and
+collect each with `--resume`. In non-interactive runs (CI) prefer
+`--wait` with a generous `--timeout`, or `--json` to capture the
+correlation id from stdout.
+
+What the detach looks like:
+
+```sh
+$ CVE=$(openjs-cna-experimental reserve)
+ℹ Reserving CVE…
+ℹ run status: pending
+ℹ run status: in_progress
+⏸ Run <correlation-id> is waiting for CNA coordinator approval (supervised bucket). The operation stays queued and runs once approved.
+  Forward to coordinator: correlation_id=<correlation-id>, run_id=<run-id>
+  Collect the result once approved: openjs-cna-experimental reserve --resume <correlation-id>
+$ echo $?
+4
+```
+
+- **Exit code 4 means "queued, waiting for approval"**, not a failure. The
+  operation runs as soon as it is approved; do not dispatch it again.
+- **Collect the result later** with the printed command:
+  `reserve --resume <id>` prints the CVE id on stdout exactly like
+  `reserve`, `publish <cve-id> --resume <id>` / `update <cve-id> --resume <id>`
+  report the outcome. `status <id>` is the generic variant. All of them
+  exit 4 again while the run is still waiting.
+- **`--wait` blocks instead** (`reserve`, single `publish`, `update`,
+  `status`, `--resume`). Time spent waiting for approval does not count
+  towards `--timeout`.
+- **`--json` prints one shape whatever the outcome** (`reserve`, single
+  `publish`, `update`, `status`, and their `--resume`), so a script can
+  branch on `status` instead of parsing stderr:
+
+  ```js
+  // exit 0
+  { "status": "completed", "correlation_id": "…", "run_id": 99, "cve_id": "CVE-2026-0042", "result": { … } }
+  // exit 4
+  { "status": "pending_approval", "correlation_id": "…", "run_id": 99 }
+  ```
+
+  Without `--json`, stdout is unchanged: the bare CVE id for `reserve`,
+  the result JSON for `publish`, nothing for `update`, and for `status`
+  the bare CVE id of a reservation or the result JSON otherwise.
+- **Rejections** end the run with `conclusion: failure` (exit 1). The
+  coordinator contacts you with what to fix; dispatch a corrected
+  operation rather than retrying the rejected one.
+- **Collect results promptly.** The CNA API finds a run that is still
+  waiting at any time, but a completed run only while it is among the
+  newest 100 dispatches. If `--resume` times out saying the API never found
+  the run, check `list` (reservations) or `get <cve-id>` (publish/update).
+- **Batch publish is not supported.** `publish -f a.json -f b.json …`
+  stops at the first record held for approval: that record is queued
+  (`pending_approval`), the rest are `not_sent`, and the command exits 4.
+  Publish the remaining records one by one. Do not rerun the batch, even
+  with `--skip-published`, before the queued record is published (check
+  with `publish <cve-id> --resume <id>`): approval alone is not enough,
+  the record goes out a minute or so later, and until then a rerun would
+  send it a second time.
 
 ### Troubleshooting
 
 - **Review reports schema blockers**: paste the container into <https://vulnogram.org/#source> to edit it visually; rerun `openjs-cna-experimental review` when done.
 - **Publish fails with a CVE-id mismatch**: the CLI argument and `container.cveMetadata.cveId` disagree. Re-check which container you meant to publish before retrying.
+- **Exit code 4 / "waiting for CNA coordinator approval"**: your bucket is supervised; see [Supervised buckets](#supervised-buckets).
 - **An operation errors out**: the CLI prints `correlation_id` and `run_id`. Forward both to your CNA coordinator — that's everything they need to look up the underlying GitHub Actions run. (We deliberately don't surface the run URL because most operators don't have access to it.)
 
 ## Library
@@ -210,7 +329,31 @@ if (report.summary.blockers > 0) {
 await cna.publishCve(cveId, record.containers.cna)
 ```
 
-Error classes (`CnaAuthError`, `CnaTimeoutError`, `CnaOperationError`, `CnaReviewBlockedError`) are exported from the package root.
+Error classes (`CnaAuthError`, `CnaTimeoutError`, `CnaOperationError`, `CnaPendingApprovalError`, `CnaReviewBlockedError`) are exported from the package root.
+
+#### Supervised buckets
+
+On a [supervised bucket](#supervised-buckets) `reserveCve`, `publishCve`
+and `updateCve` throw `CnaPendingApprovalError` (carrying `correlationId`
+and `runId`) as soon as the run is held for coordinator approval. Pass
+`waitForApproval: true` to keep polling instead; the time spent waiting does
+not count towards `timeoutMs`. Re-attach to a held run later without
+dispatching again:
+
+```js
+import { CnaPendingApprovalError } from '@ulisesgascon/openjs-cna-tools'
+
+try {
+  const { cveId } = await cna.reserveCve()
+} catch (error) {
+  if (!(error instanceof CnaPendingApprovalError)) throw error
+  saveForLater(error.correlationId)
+}
+
+// later: same errors as the original call, including CnaPendingApprovalError
+const { cveId } = await cna.resumeReserveCve(correlationId)
+const { result } = await cna.resume(correlationId) // publish / update / any run
+```
 
 ### CVSS
 
@@ -244,8 +387,11 @@ const review = reviewRecords(entries, { strict: true })
 
 // Reviews again, sends nothing if any record has a blocker, then publishes
 // each one; `results` is [{ file, cveId, status, correlationId, runId, error }]
-// with status published | skipped | failed.
-const { blocked, results } = await publishRecords(entries, {
+// with status published | skipped | failed | pending_approval | not_sent.
+// On a supervised bucket the batch stops at the first record held for
+// approval (`pending_approval`), the rest are `not_sent`, and `stopped`
+// is 'supervised' (null otherwise).
+const { blocked, stopped, results } = await publishRecords(entries, {
   client: cna,
   skipPublished: true,
   onProgress: (event) => console.error(event.cveId, event.status)
