@@ -8,7 +8,7 @@
 // id against its CLI argument.
 
 import { parseComponentArgs, buildCli, readFileOrStdin } from '../lib/component-utils.js'
-import { convertGhsaToRecord } from '../lib/convert/ghsa.js'
+import { convertGhsaToRecord, OPENJS_CNA_ADVISORIES_URL } from '../lib/convert/ghsa.js'
 
 export const command = 'convert'
 export const describe = 'Convert a GitHub Security Advisory into a v5.2 CNA Container draft.'
@@ -73,9 +73,11 @@ Input shapes:
     Read raw GHSA advisory JSON from stdin (for pre-fetched payloads
     or private/draft advisories the operator has fetched themselves).
 
-References for the CNA Container are derived from the advisory's
-\`references[]\` array. Put your vendor-advisory URL there before
-converting.
+References for the CNA Container are always the advisory's own page
+(tagged vendor-advisory) and ${OPENJS_CNA_ADVISORIES_URL}.
+Links in the advisory's references or in a References section of its
+description are not copied; add any other link to the JSON before
+publishing.
 `
   )
 }
