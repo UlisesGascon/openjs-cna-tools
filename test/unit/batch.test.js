@@ -2,7 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { publishRecords, reviewRecords } from '../../lib/batch.js'
-import { CnaAuthError, CnaOperationError } from '../../lib/errors.js'
+import { CnaAuthError, CnaOperationError, CnaPendingApprovalError } from '../../lib/errors.js'
 import { buildCvssMetric, buildRecordEnvelope } from '../../lib/record.js'
 
 // A record that passes the strict reviewer, so tests only break it on
@@ -168,5 +168,40 @@ describe('publishRecords', () => {
     const [entry] = entries('CVE-2026-0001')
     delete entry.record.cveMetadata
     await assert.rejects(publishRecords([entry], { client: fakeClient(), skipReview: true }), /needs cveMetadata.cveId/)
+  })
+})
+
+describe('publishRecords on a supervised bucket', () => {
+  it('stops at the first record held for approval and sends nothing after it', async () => {
+    const list = entries('CVE-2026-0001', 'CVE-2026-0002', 'CVE-2026-0003')
+    const held = new CnaPendingApprovalError('waiting', { correlationId: 'corr-held', runId: 9 })
+    const client = fakeClient({ script: { 'CVE-2026-0001': held } })
+    const progress = []
+    const outcome = await publishRecords(list, { client, onProgress: (e) => progress.push(e.status) })
+    assert.equal(outcome.blocked, false)
+    assert.equal(outcome.stopped, 'supervised')
+    assert.deepEqual(outcome.results.map((r) => [r.cveId, r.status, r.correlationId]), [
+      ['CVE-2026-0001', 'pending_approval', 'corr-held'],
+      ['CVE-2026-0002', 'not_sent', undefined],
+      ['CVE-2026-0003', 'not_sent', undefined]
+    ])
+    assert.deepEqual(progress, ['pending_approval', 'not_sent', 'not_sent'])
+    assert.deepEqual(client.calls.map((c) => c.slice(0, 2)), [['publishCve', 'CVE-2026-0001']])
+  })
+
+  it('does not run the published check for records after the stop', async () => {
+    const list = entries('CVE-2026-0001', 'CVE-2026-0002')
+    const held = new CnaPendingApprovalError('waiting', { correlationId: 'corr-held' })
+    const client = fakeClient({ script: { 'CVE-2026-0001': held } })
+    await publishRecords(list, { client, skipPublished: true })
+    assert.deepEqual(client.calls.map((c) => c.slice(0, 2)), [
+      ['getCve', 'CVE-2026-0001'],
+      ['publishCve', 'CVE-2026-0001']
+    ])
+  })
+
+  it('reports stopped as null when no record was held', async () => {
+    const outcome = await publishRecords(entries('CVE-2026-0001'), { client: fakeClient() })
+    assert.equal(outcome.stopped, null)
   })
 })
