@@ -16,12 +16,20 @@
 // have a published record, so reruns after a partial failure stay green.
 // --json prints one result per record on stdout. Exit code is 1 when the
 // review blocked or any record failed.
+//
+// Supervised buckets hold each publish for coordinator approval. A single
+// publish detaches (exit 4) unless --wait is given; `--resume <correlation-id>`
+// collects the outcome later. A batch stops at the first held record (it is
+// queued and will be published once approved) and sends nothing after it,
+// exit 4: batches are not supported on supervised buckets.
 
 import {
   parseComponentArgs,
   buildClient,
   buildCli,
-  readFileOrStdin
+  readFileOrStdin,
+  finishWrite,
+  WAIT_OPTION
 } from '../lib/component-utils.js'
 import { reviewRecord } from '../lib/review/index.js'
 import { publishRecords } from '../lib/batch.js'
@@ -35,7 +43,9 @@ export async function handler (argv) {
     file: { type: 'string', short: 'f', multiple: true },
     'skip-review': { type: 'boolean' },
     'no-strict': { type: 'boolean' },
-    'skip-published': { type: 'boolean' }
+    'skip-published': { type: 'boolean' },
+    ...WAIT_OPTION,
+    resume: { type: 'string' }
   }, { allowPositionals: true })
   if (parsed.values.help) return printHelp()
 
@@ -44,10 +54,25 @@ export async function handler (argv) {
   const strict = !parsed.values['no-strict']
   const skipReview = parsed.values['skip-review']
 
+  if (parsed.values.resume) {
+    if (!cveId || files.length) {
+      process.stderr.write('✖ --resume needs the CVE id and no -f: openjs-cna-experimental publish <CVE-...> --resume <correlation-id>\n')
+      process.exit(64)
+    }
+    const cli = buildCli(parsed)
+    const client = buildClient(parsed)
+    cli.info(`Collecting publish of ${cveId}…`)
+    return finishPublish(cli, parsed, cveId, (opts) => client.resume(parsed.values.resume, opts))
+  }
   if (!cveId) {
     if (files.length === 0) {
       process.stderr.write('✖ Missing CVE id. Usage: openjs-cna-experimental publish <CVE-...> -f record.json\n' +
         '  or, for a batch: openjs-cna-experimental publish -f a.json -f b.json\n')
+      process.exit(64)
+    }
+    if (parsed.values.wait) {
+      process.stderr.write('✖ --wait applies to a single publish. Batches are not supported on supervised buckets:\n' +
+        '  publish each record with openjs-cna-experimental publish <CVE-...> -f record.json --wait\n')
       process.exit(64)
     }
     return publishMany(files, {
@@ -117,16 +142,11 @@ export async function handler (argv) {
   }
 
   cli.info(`Publishing ${cveId}…`)
-  const { correlationId, runId, result } = await client.publishCve(cveId, container, {
-    onPoll: (run) => {
-      if (run.status && run.status !== 'completed') cli.info(`run status: ${run.status}`)
-    }
-  })
-  cli.ok(`Published ${cveId}`)
-  if (correlationId || runId) {
-    cli.info(`Forward to coordinator if needed: correlation_id=${correlationId ?? '?'}, run_id=${runId ?? '?'}`)
-  }
-  if (result) process.stdout.write(JSON.stringify(result, null, 2) + '\n')
+  return finishPublish(cli, parsed, cveId, (opts) => client.publishCve(cveId, container, opts))
+}
+
+function finishPublish (cli, parsed, cveId, run) {
+  return finishWrite(cli, parsed.values, { verb: 'publish', done: 'Published', cveId, run, printResult: true })
 }
 
 async function publishMany (files, { parsed, strict, skipReview, skipPublished }) {
@@ -160,6 +180,8 @@ async function publishMany (files, { parsed, strict, skipReview, skipPublished }
       const trace = traceOf(event)
       if (event.status === 'published') cli.ok(`Published ${event.cveId}${trace}`)
       else if (event.status === 'skipped') cli.info(`Skipped ${event.cveId}: ${event.reason}`)
+      else if (event.status === 'pending_approval') cli.warn(`${event.cveId} is waiting for CNA coordinator approval${trace}`)
+      else if (event.status === 'not_sent') cli.info(`Not sent ${event.cveId}`)
       else cli.error(`Failed ${event.cveId}: ${event.error}${trace}`)
     }
   })
@@ -176,6 +198,7 @@ async function publishMany (files, { parsed, strict, skipReview, skipPublished }
   }
 
   if (parsed.values.json) process.stdout.write(JSON.stringify(outcome.results, null, 2) + '\n')
+  if (outcome.stopped === 'supervised') return reportSupervisedStop(cli, outcome.results)
   const failed = outcome.results.filter((item) => item.status === 'failed')
   const published = outcome.results.filter((item) => item.status === 'published').length
   const skipped = outcome.results.filter((item) => item.status === 'skipped').length
@@ -185,6 +208,26 @@ async function publishMany (files, { parsed, strict, skipReview, skipPublished }
     cli.info('Forward the correlation_id / run_id pairs above to your CNA coordinator.')
     process.exit(1)
   }
+}
+
+// The batch hit a supervised bucket and stopped. Explain what is in flight,
+// what was not sent, and how to carry on without sending a record twice.
+function reportSupervisedStop (cli, results) {
+  const pending = results.find((item) => item.status === 'pending_approval')
+  const notSent = results.filter((item) => item.status === 'not_sent')
+  const failed = results.filter((item) => item.status === 'failed')
+  cli.log('')
+  cli.error('Batch publish is not supported on supervised buckets. Stopped after the first record that needs approval.')
+  cli.info(`${pending.cveId} is queued and will be published once a CNA coordinator approves it.`)
+  cli.info(`  Collect the outcome: openjs-cna-experimental publish ${pending.cveId} --resume ${pending.correlationId}`)
+  if (failed.length) cli.info(`Failed before the stop: ${failed.map((item) => item.cveId).join(', ')}`)
+  if (notSent.length) {
+    cli.info(`Not sent: ${notSent.map((item) => item.cveId).join(', ')}`)
+    cli.info('  Publish each one on its own: openjs-cna-experimental publish <cve-id> -f <file>')
+  }
+  cli.warn(`Do not rerun this batch (even with --skip-published) before ${pending.cveId} is published ` +
+    '(check with the --resume command above): until then a rerun would send it a second time.')
+  process.exit(4)
 }
 
 function traceOf (event) {
@@ -215,6 +258,7 @@ function printHelp () {
   process.stderr.write(
 `openjs-cna-experimental publish <cve-id> [-f record.json]
 openjs-cna-experimental publish -f a.json -f b.json … [--skip-published]
+openjs-cna-experimental publish <cve-id> --resume <correlation-id>
 
 Publish v5.2 CVE Records against already-reserved CVE ids. Default
 behavior runs the reviewer first (strict — warnings block too) and aborts
@@ -226,12 +270,26 @@ then each is published in order (a failure does not stop the others). One
 confirmation covers the batch. Exit code is 1 if the review blocked or any
 record failed.
 
+Supervised buckets hold each publish until a CNA coordinator approves it,
+which can take hours. A single publish then stops with exit code 4 and
+prints the correlation_id (the publish stays queued); collect it later
+with --resume, or pass --wait to block. Batches are not supported on
+supervised buckets: the batch stops after the first record that needs
+approval, sends nothing after it and exits 4.
+
 Options:
   -f, --file <path>     read a record from a file (default: stdin); repeatable
   --skip-review         do not run the reviewer
   --no-strict           let warnings pass through (only true blockers abort)
   --skip-published      batch only: skip ids the CNA already has published
-  --json                batch only: print one result per record on stdout
+  --json                batch: print one result per record on stdout;
+                        single: print { status, correlation_id, run_id,
+                        cve_id, result }, status completed (exit 0) or
+                        pending_approval (exit 4)
+  --wait                single only: keep waiting through the approval (the
+                        --timeout clock is paused while waiting)
+  --resume <id>         single only: collect the outcome of an earlier
+                        publish by correlation id instead of sending again
   [global flags]
 `
   )

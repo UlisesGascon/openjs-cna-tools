@@ -1,7 +1,7 @@
 // openjs-cna-experimental get <cve-id>
 // Fetches the v5.2 container for a published CVE from MITRE via the CNA API.
 
-import { parseComponentArgs, buildClient, buildCli } from '../lib/component-utils.js'
+import { parseComponentArgs, buildClient, buildCli, pollOptions } from '../lib/component-utils.js'
 
 export const command = 'get'
 export const describe = 'Fetch the CNA Container for a published CVE.'
@@ -17,9 +17,7 @@ export async function handler (argv) {
   const cli = buildCli(parsed)
   const client = buildClient(parsed)
   cli.info(`Fetching ${cveId}…`)
-  const record = await client.getCve(cveId, {
-    onPoll: (run) => { if (run.status !== 'completed') cli.info(`run status: ${run.status}`) }
-  })
+  const record = await client.getCve(cveId, pollOptions(cli))
   cli.ok(`Got ${cveId}`)
   process.stdout.write(JSON.stringify(record, null, 2) + '\n')
 }

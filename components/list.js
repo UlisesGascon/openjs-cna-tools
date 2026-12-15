@@ -1,7 +1,7 @@
 // openjs-cna-experimental list
 // Lists all CVE ids in the bucket. One id per line by default; --json for array.
 
-import { parseComponentArgs, buildClient, buildCli } from '../lib/component-utils.js'
+import { parseComponentArgs, buildClient, buildCli, pollOptions } from '../lib/component-utils.js'
 
 export const command = 'list'
 export const describe = 'List all CVEs in the bucket.'
@@ -12,9 +12,7 @@ export async function handler (argv) {
   const cli = buildCli(parsed)
   const client = buildClient(parsed)
   cli.info('Listing CVEs…')
-  const ids = await client.listCves({
-    onPoll: (run) => { if (run.status !== 'completed') cli.info(`run status: ${run.status}`) }
-  })
+  const ids = await client.listCves(pollOptions(cli))
   cli.ok(`Found ${ids.length} CVE id(s)`)
   if (parsed.values.json) {
     process.stdout.write(JSON.stringify(ids, null, 2) + '\n')
