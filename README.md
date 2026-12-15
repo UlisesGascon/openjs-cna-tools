@@ -310,10 +310,10 @@ const cna = new CnaClient({
 
 const { cveId } = await cna.reserveCve()
 
-// `source` is a published GitHub advisory URL. References (including any
-// vendor-advisory blog post you want surfaced on the CVE record) come
-// from the advisory's own `references[]` — set them on GitHub, not via
-// any per-call override here. Pass `cveId` to stamp it into `cveMetadata`.
+// `source` is a published GitHub advisory URL. References are always the
+// advisory page and https://cna.openjsf.org/security-advisories.html; add
+// any other link to `record.containers.cna.references` before publishing.
+// Pass `cveId` to stamp it into `cveMetadata`.
 const record = await convertGhsaToRecord({
   source: 'https://github.com/owner/repo/security/advisories/GHSA-xxxx-xxxx-xxxx',
   cveId

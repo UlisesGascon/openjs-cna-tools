@@ -4,13 +4,15 @@ import assert from 'node:assert/strict'
 import {
   mapAdvisoryToRecord,
   parseAdvisoryUrl,
-  ENGINE_ID
+  ENGINE_ID,
+  OPENJS_CNA_ADVISORIES_URL
 } from '../../lib/convert/ghsa.js'
 
 // Sample GHSA advisory in the shape the GitHub REST API returns. Tests
 // override fields per case to focus the assertion.
 const sampleAdvisory = () => ({
   ghsa_id: 'GHSA-xxxx-xxxx-xxxx',
+  html_url: 'https://github.com/demo/demo/security/advisories/GHSA-xxxx-xxxx-xxxx',
   summary: 'demo: vulnerable to demonstration',
   description: (
     'A demonstration vulnerability that affects the demo package when ' +
@@ -202,9 +204,8 @@ describe('mapAdvisoryToRecord — descriptions (markdown)', () => {
       'non-References sections kept as raw Markdown')
   })
 
-  it('still routes the description References URLs into cna.references[]', () => {
+  it('does not copy the description References URLs into cna.references[]', () => {
     const advisory = sampleAdvisory()
-    // No API references[]; the description is the only source.
     advisory.references = null
     advisory.description = [
       '### Impact',
@@ -217,8 +218,8 @@ describe('mapAdvisoryToRecord — descriptions (markdown)', () => {
     ].join('\n')
     const c = mapAdvisoryToRecord(advisory)
     const urls = (c.containers.cna.references ?? []).map(r => r.url)
-    assert.ok(urls.includes('https://example.com/from-description-only'),
-      'URL from description References block surfaced in cna.references[]')
+    assert.ok(!urls.includes('https://example.com/from-description-only'),
+      'references are always GHSA + CNA page, never scraped from prose')
   })
 
   it('preserves the original Markdown in supportingMedia[0]', () => {
@@ -424,13 +425,33 @@ describe('mapAdvisoryToRecord — affected (with versionType)', () => {
   })
 })
 
-describe('mapAdvisoryToRecord — references (derived from advisory)', () => {
-  it('falls back to the description "### References" section when references is null (per-repo)', () => {
-    // Per-repo /security-advisories returns references: null. The actual
-    // URLs live in the Markdown description under a "References" header.
+describe('mapAdvisoryToRecord — references (always GHSA + CNA page)', () => {
+  const html = 'https://github.com/demo/demo/security/advisories/GHSA-xxxx-xxxx-xxxx'
+
+  it('lists the advisory page (vendor-advisory) and the OpenJS CNA page', () => {
+    const c = mapAdvisoryToRecord(sampleAdvisory())
+    assert.deepEqual(c.containers.cna.references, [
+      { url: html, tags: ['vendor-advisory'] },
+      { url: OPENJS_CNA_ADVISORIES_URL }
+    ])
+  })
+
+  it('emits both pages for an advisory with no references and no References section', () => {
+    // The fast-uri GHSA-333x-w4r6-6crp case: this used to convert to an
+    // empty references[], which MITRE rejects.
     const advisory = {
       ...sampleAdvisory(),
       references: null,
+      description: '### Impact\n\nSome impact text.'
+    }
+    const urls = mapAdvisoryToRecord(advisory).containers.cna.references.map(r => r.url)
+    assert.deepEqual(urls, [html, OPENJS_CNA_ADVISORIES_URL])
+  })
+
+  it('ignores the advisory references[] and the description References section', () => {
+    const advisory = {
+      ...sampleAdvisory(),
+      references: [{ url: 'https://example.com/api-ref' }, 'https://example.com/raw-ref'],
       description: [
         '### Impact',
         '',
@@ -438,120 +459,25 @@ describe('mapAdvisoryToRecord — references (derived from advisory)', () => {
         '',
         '### References',
         '',
-        '- https://github.com/expressjs/multer/security/advisories/GHSA-xxxx-xxxx-xxxx',
-        '- https://www.cve.org/CVERecord?id=CVE-2026-3520',
-        '- https://github.com/expressjs/multer/commit/abc123def456',
-        '- https://cna.openjsf.org/security-advisories.html'
+        '- https://example.com/from-description',
+        `- ${OPENJS_CNA_ADVISORIES_URL}`
       ].join('\n')
     }
-    const c = mapAdvisoryToRecord(advisory)
-    const urls = c.containers.cna.references.map(r => r.url)
-    assert.ok(urls.includes('https://github.com/expressjs/multer/security/advisories/GHSA-xxxx-xxxx-xxxx'))
-    assert.ok(urls.includes('https://www.cve.org/CVERecord?id=CVE-2026-3520'))
-    assert.ok(urls.includes('https://github.com/expressjs/multer/commit/abc123def456'))
-    assert.ok(urls.includes('https://cna.openjsf.org/security-advisories.html'))
+    const urls = mapAdvisoryToRecord(advisory).containers.cna.references.map(r => r.url)
+    assert.deepEqual(urls, [html, OPENJS_CNA_ADVISORIES_URL])
   })
 
-  it('parses the **References** bold header too', () => {
-    const advisory = {
-      ...sampleAdvisory(),
-      references: [],
-      description: '**References**\n\n- https://example.com/x\n- https://example.com/y'
-    }
+  it('uses the global advisory page when that is the html_url', () => {
+    const global = 'https://github.com/advisories/GHSA-xxxx-xxxx-xxxx'
+    const advisory = { ...sampleAdvisory(), html_url: global }
     const c = mapAdvisoryToRecord(advisory)
-    const urls = c.containers.cna.references.map(r => r.url).sort()
-    assert.deepEqual(urls, ['https://example.com/x', 'https://example.com/y'])
+    assert.deepEqual(c.containers.cna.references[0], { url: global, tags: ['vendor-advisory'] })
   })
 
-  it('stops at the next heading instead of pulling URLs from later sections', () => {
-    const advisory = {
-      ...sampleAdvisory(),
-      references: [],
-      description: [
-        '### References',
-        '',
-        '- https://example.com/in-references',
-        '',
-        '### Follow-up',
-        '',
-        '- https://example.com/NOT-a-reference'
-      ].join('\n')
-    }
-    const c = mapAdvisoryToRecord(advisory)
-    const urls = c.containers.cna.references.map(r => r.url)
-    assert.ok(urls.includes('https://example.com/in-references'))
-    assert.ok(!urls.includes('https://example.com/NOT-a-reference'))
-  })
-
-  it('passes the GHSA references through verbatim', () => {
-    const c = mapAdvisoryToRecord(sampleAdvisory())
-    const urls = c.containers.cna.references.map(r => r.url)
-    assert.ok(urls.includes('https://github.com/demo/demo/security/advisories/GHSA-xxxx-xxxx-xxxx'))
-  })
-
-  it('tags the canonical (self-reference) advisory URL as vendor-advisory', () => {
-    // The advisory's own GitHub page is what we're publishing — the
-    // OpenJS CNA is the vendor. Every other URL is left untagged so the
-    // operator can hand-tag in Vulnogram before publish if needed.
-    const advisory = sampleAdvisory() // ghsa_id: 'GHSA-xxxx-xxxx-xxxx'
-    advisory.references = [
-      { url: 'https://github.com/demo/demo/security/advisories/GHSA-xxxx-xxxx-xxxx' }
-    ]
-    const c = mapAdvisoryToRecord(advisory)
-    assert.deepEqual(c.containers.cna.references[0].tags, ['vendor-advisory'])
-  })
-
-  it('leaves third-party GitHub advisory URLs (different GHSA) untagged', () => {
-    const advisory = sampleAdvisory()
-    advisory.references = [
-      { url: 'https://github.com/other/repo/security/advisories/GHSA-aaaa-bbbb-cccc' }
-    ]
-    const c = mapAdvisoryToRecord(advisory)
-    assert.equal(c.containers.cna.references[0].tags, undefined,
-      'third-party advisory URLs are left untagged for the operator to classify')
-  })
-
-  it('leaves CVE / commit / blog URLs untagged (no auto-classification)', () => {
-    const advisory = sampleAdvisory()
-    advisory.references = [
-      { url: 'https://www.cve.org/CVERecord?id=CVE-2026-3520' },
-      { url: 'https://github.com/demo/demo/commit/7e66481f8b2e6c54b982b34c152479e096ce2752' },
-      { url: 'https://nodejs.org/en/blog/vulnerability/april-2026-security-releases' }
-    ]
-    const c = mapAdvisoryToRecord(advisory)
-    for (const ref of c.containers.cna.references) {
-      assert.equal(ref.tags, undefined,
-        `URL ${ref.url} should be left untagged (no auto-classification)`)
-    }
-  })
-
-  it('omits tags for URLs that do not match a known pattern', () => {
-    const advisory = sampleAdvisory()
-    advisory.references = [{ url: 'https://example.com/random-page' }]
-    const c = mapAdvisoryToRecord(advisory)
-    assert.equal(c.containers.cna.references[0].url, 'https://example.com/random-page')
-    assert.equal(c.containers.cna.references[0].tags, undefined)
-  })
-
-  it('handles references that are plain URL strings', () => {
-    const advisory = sampleAdvisory()
-    advisory.references = ['https://example.com/raw-ref-1', { url: 'https://example.com/object-ref' }]
-    const c = mapAdvisoryToRecord(advisory)
-    const urls = c.containers.cna.references.map(r => r.url)
-    assert.ok(urls.includes('https://example.com/raw-ref-1'))
-    assert.ok(urls.includes('https://example.com/object-ref'))
-  })
-
-  it('deduplicates references that appear more than once', () => {
-    const advisory = sampleAdvisory()
-    advisory.references = [
-      { url: 'https://example.com/x' },
-      'https://example.com/x',
-      { url: 'https://example.com/x' }
-    ]
-    const c = mapAdvisoryToRecord(advisory)
-    const urls = c.containers.cna.references.map(r => r.url)
-    assert.equal(urls.filter(u => u === 'https://example.com/x').length, 1)
+  it('keeps only the CNA page when the advisory has no html_url', () => {
+    const advisory = { ...sampleAdvisory(), html_url: undefined }
+    const urls = mapAdvisoryToRecord(advisory).containers.cna.references.map(r => r.url)
+    assert.deepEqual(urls, [OPENJS_CNA_ADVISORIES_URL])
   })
 })
 
